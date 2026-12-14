@@ -1,0 +1,150 @@
+<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>基因體組裝圖 Genome Assembly Graph</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0b1020;color:#e8ecff}
+header{padding:22px 16px;background:linear-gradient(135deg,#1b1f4b,#3a2a7a 60%,#6c3fb5)}h1{margin:0;font-size:clamp(22px,5vw,36px)}header p{opacity:.92;max-width:920px;line-height:1.6}
+main{max-width:1100px;margin:auto;padding:14px;display:grid;gap:14px}.card{background:#151a33;border:1px solid #2b3465;border-radius:16px;padding:16px}
+textarea{width:100%;min-height:120px;background:#0d1228;color:#b9f6ca;border:1px solid #3a4580;border-radius:10px;padding:10px;font-family:ui-monospace,monospace}
+button,select,input{font:inherit}button{background:#ffd166;color:#2a1d00;border:0;border-radius:10px;padding:10px 14px;font-weight:700;cursor:pointer}button.alt{background:#232a52;color:#e8ecff}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}input[type=range]{accent-color:#ffd166}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}.stat{background:#0d1228;border-radius:12px;padding:12px}.stat b{font-size:23px;display:block;color:#7bf1a8}
+canvas{width:100%;height:340px;background:#0d1228;border-radius:12px}.note{color:#aab3d9;font-size:13px;line-height:1.7}.mono{font-family:ui-monospace,monospace;word-break:break-all}
+.contig{background:#0d1228;border-left:4px solid #7bf1a8;border-radius:8px;padding:10px;margin:8px 0}.contig.branch{border-color:#ffd166}
+footer{padding:20px;text-align:center;color:#8d96c4;font-size:13px;line-height:1.7}.badge{display:inline-block;padding:2px 8px;border-radius:99px;background:#232a52}
+@media(max-width:640px){canvas{height:260px}}
+</style></head><body>
+<header><h1>🕸️ 基因體組裝圖</h1><p>把短讀段切成 k-mer，建立 <b>De Bruijn 圖</b>（節點＝(k−1)-mer，邊＝k-mer）：低覆蓋邊視為測序錯誤剪除、非分叉路徑壓縮成 unitig、重複序列造成分叉與氣泡（bubble），最後沿圖走出 contig 並計算 N50。</p></header>
+<main>
+<section class="card"><h2>1. 讀段（每行一條，ACGT）</h2>
+<textarea id="reads" aria-label="讀段"></textarea>
+<div class="row"><button id="run">🧩 組裝</button><button class="alt" id="sample">範例：含重複序列</button><button class="alt" id="errSample">範例：含測序錯誤</button><span id="info" class="note"></span></div>
+<div class="row"><label>k 值 <input type="range" id="k" min="3" max="31" step="2" value="11"> <b id="kV">11</b></label>
+<label>錯誤剪除：邊覆蓋 &lt; <input type="range" id="minCov" min="1" max="6" value="2"> <b id="minCovV">2</b></label>
+<label>最短 contig <input type="range" id="minLen" min="0" max="200" step="10" value="0"> <b id="minLenV">0</b> bp</label></div>
+<p class="note">教學模型：單向（非 canonical / 非雙股）k-mer、無配對讀段與 scaffolding。k 太小→重複塌陷分叉多；k 太大→錯誤與低覆蓋使圖碎裂。剪除低覆蓋邊即簡易錯誤修正；氣泡＝兩條不同路徑連接同一對節點（多為 SNP/錯誤）。</p></section>
+
+<section class="card"><div class="grid" id="stats"></div>
+<h3>De Bruijn 圖（unitig 壓縮後；節點大小∝覆蓋，黃色＝分叉節點）</h3><canvas id="cv" width="1000" height="340"></canvas>
+<p class="note" id="graphNote"></p></section>
+
+<section class="card"><h2>2. Contigs</h2><div id="contigs"></div></section>
+</main>
+<footer>免責聲明：本工具為非營利教育用途，組裝結果為示意／教學模型，不可作為真實基因體組裝或任何研究、臨床決策依據；正式組裝請使用經驗證的組裝軟體與完整品質評估。</footer>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+function cleanSeq(s){return String(s||"").toUpperCase().replace(/[^ACGT]/g,"");}
+function parseReads(text){return String(text||"").split(/\n+/).map(l=>cleanSeq(l.replace(/^>.*/,""))).filter(r=>r.length>0);}
+/* Build de Bruijn graph: nodes (k-1)-mers, edges k-mers with counts.
+   Edges with count < minCov are pruned (error correction). */
+function buildGraph(reads,k,minCov){
+ minCov=minCov==null?1:minCov;
+ const edgeCounts=new Map();let totalKmers=0;
+ for(const r of reads){const s=cleanSeq(r);for(let i=0;i+k<=s.length;i++){const km=s.slice(i,i+k);edgeCounts.set(km,(edgeCounts.get(km)||0)+1);totalKmers++;}}
+ const edges=new Map(),nodes=new Map();let pruned=0;
+ const node=id=>{if(!nodes.has(id))nodes.set(id,{id,out:new Set(),inn:new Set(),cov:0});return nodes.get(id);};
+ for(const [km,c] of edgeCounts){
+  if(c<minCov){pruned++;continue;}
+  const from=km.slice(0,k-1),to=km.slice(1);
+  edges.set(km,{kmer:km,from,to,count:c});
+  node(from).out.add(km);node(to).inn.add(km);node(from).cov+=c;node(to).cov+=c;
+ }
+ return {k,nodes,edges,totalKmers,distinctKmers:edgeCounts.size,prunedEdges:pruned};
+}
+/* Compress non-branching paths into unitigs. Start at branch/start nodes,
+   walk while next node has indeg=outdeg=1. Remaining cycles handled after. */
+function unitigs(graph){
+ const {nodes,edges,k}=graph;const used=new Set();const out=[];
+ const isBranch=n=>{const nd=nodes.get(n);return !nd||nd.inn.size!==1||nd.out.size!==1;};
+ function walk(startEdge){
+  let seq=startEdge.kmer;let cov=startEdge.count;let nEdges=1;used.add(startEdge.kmer);
+  let cur=startEdge.to;
+  while(!isBranch(cur)){
+   const nextK=[...nodes.get(cur).out][0];if(used.has(nextK))break;
+   const e=edges.get(nextK);used.add(nextK);seq+=nextK[k-1];cov+=e.count;nEdges++;cur=e.to;
+  }
+  return {seq,from:startEdge.from,to:cur,edges:nEdges,meanCov:+(cov/nEdges).toFixed(2),length:seq.length};
+ }
+ for(const e of edges.values())if(isBranch(e.from)&&!used.has(e.kmer))out.push(walk(e));
+ for(const e of edges.values())if(!used.has(e.kmer))out.push(walk(e)); // pure cycles
+ out.sort((a,b)=>b.length-a.length);
+ return out;
+}
+function findBubbles(units){
+ const byPair=new Map();
+ for(const u of units){const key=u.from+"→"+u.to;if(!byPair.has(key))byPair.set(key,[]);byPair.get(key).push(u);}
+ const bubbles=[];
+ for(const [key,us] of byPair)if(us.length>1&&us[0].from!==us[0].to)bubbles.push({from:us[0].from,to:us[0].to,paths:us.map(u=>u.seq)});
+ return bubbles;
+}
+function n50(lengths){
+ if(!lengths.length)return 0;const s=[...lengths].sort((a,b)=>b-a);const half=s.reduce((a,b)=>a+b,0)/2;let acc=0;
+ for(const L of s){acc+=L;if(acc>=half)return L;}return s[s.length-1];
+}
+function assemble(reads,k,minCov){
+ const graph=buildGraph(reads,k,minCov);
+ const units=unitigs(graph);
+ const bubbles=findBubbles(units);
+ const branchNodes=[...graph.nodes.values()].filter(n=>n.inn.size>1||n.out.size>1);
+ /* Eulerian check on unitig graph: trail exists if 0 or 2 unbalanced nodes (weakly, ignoring connectivity) */
+ const bal=new Map();
+ for(const u of units){bal.set(u.from,(bal.get(u.from)||0)+1);bal.set(u.to,(bal.get(u.to)||0)-1);}
+ const unbalanced=[...bal.values()].filter(v=>v!==0).length;
+ return {graph,unitigs:units,bubbles,branchNodes:branchNodes.length,
+  contigs:units.map(u=>u.seq),totalLength:units.reduce((a,u)=>a+u.length,0),
+  n50:n50(units.map(u=>u.length)),eulerianTrail:unbalanced===0||unbalanced===2,unbalanced};
+}
+function mulberry(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function simulateReads(genome,readLen,depth,errRate,seed){
+ const r=mulberry(seed||42);const n=Math.max(1,Math.round(genome.length*depth/readLen));const reads=[];
+ for(let i=0;i<n;i++){const start=Math.floor(r()*(genome.length-readLen+1));let s=genome.slice(start,start+readLen).split("");
+  for(let j=0;j<s.length;j++)if(r()<errRate)s[j]="ACGT"[Math.floor(r()*4)];
+  reads.push(s.join(""));}
+ return reads;
+}
+const REPEAT="ACGTTGCAAGTCCTGATCGATCGTTAACCGGTTAAGGCCTTACGATCGATCGTTAACCGGTTAAGGCCTTACGTTGCAAGTCCTGATCGATCGTACGTAGCTAGCTACGATCG";
+const SAMPLE_GENOME=REPEAT;
+let result=null;
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function drawGraph(){
+ const cv=$("cv");if(!cv||!cv.getContext)return;let ctx;try{ctx=cv.getContext("2d");}catch(e){return;}if(!ctx||!result)return;
+ const W=cv.width,H=cv.height;ctx.clearRect(0,0,W,H);
+ const ids=new Set();result.unitigs.forEach(u=>{ids.add(u.from);ids.add(u.to);});
+ const list=[...ids].slice(0,60);const pos=new Map();
+ list.forEach((id,i)=>{const a=2*Math.PI*i/Math.max(1,list.length);pos.set(id,{x:W/2+Math.cos(a)*(W/2-90),y:H/2+Math.sin(a)*(H/2-45)});});
+ ctx.strokeStyle="#4a5aa8";ctx.lineWidth=1.4;
+ for(const u of result.unitigs){const a=pos.get(u.from),b=pos.get(u.to);if(!a||!b)continue;
+  ctx.beginPath();if(u.from===u.to){ctx.arc(a.x,a.y-16,14,0,7);}else{ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);}ctx.stroke();
+  ctx.fillStyle="#aab3d9";ctx.font="11px sans-serif";ctx.fillText(u.length+"bp",(a.x+b.x)/2+4,(a.y+b.y)/2-4);}
+ for(const id of list){const p=pos.get(id);const nd=result.graph.nodes.get(id);
+  const branch=nd&&(nd.inn.size>1||nd.out.size>1);
+  ctx.fillStyle=branch?"#ffd166":"#7bf1a8";ctx.beginPath();ctx.arc(p.x,p.y,branch?9:6,0,7);ctx.fill();
+  ctx.fillStyle="#e8ecff";ctx.font="10px monospace";ctx.fillText(id,p.x+10,p.y+3);}
+ $("graphNote").textContent=list.length<ids.size?("節點過多，僅繪製前 "+list.length+" / "+ids.size+" 個 unitig 端點。"):"";
+}
+function run(){
+ const reads=parseReads($("reads").value);const k=+$("k").value,minCov=+$("minCov").value,minLen=+$("minLen").value;
+ $("info").textContent=reads.length+" 條讀段，總長 "+reads.reduce((a,r)=>a+r.length,0)+" bp";
+ result=assemble(reads,k,minCov);
+ const shown=result.unitigs.filter(u=>u.length>=minLen);
+ $("stats").innerHTML=[["節點 (k−1)-mer",result.graph.nodes.size],["邊 k-mer",result.graph.edges.size],
+  ["剪除錯誤邊",result.graph.prunedEdges],["分叉節點",result.branchNodes],["氣泡",result.bubbles.length],
+  ["Contig 數",shown.length],["總長 bp",shown.reduce((a,u)=>a+u.length,0)],["N50",n50(shown.map(u=>u.length))]]
+  .map(x=>`<div class="stat"><b>${x[1]}</b>${x[0]}</div>`).join("");
+ $("contigs").innerHTML=(shown.map((u,i)=>`<div class="contig${result.bubbles.some(b=>b.paths.includes(u.seq))?" branch":""}">
+   <b>contig_${i+1}</b> <span class="badge">${u.length} bp</span> <span class="badge">平均覆蓋 ${u.meanCov}×</span>
+   <span class="badge">${esc(u.from)} → ${esc(u.to)}</span>
+   <div class="mono">${esc(u.seq)}</div></div>`).join("")||'<p class="note">無 contig：請降低 k 或剪除門檻。</p>')
+  +`<p class="note">歐拉路徑條件（unitig 圖）：不平衡節點 ${result.unbalanced} 個 → ${result.eulerianTrail?"存在歐拉路徑（可一筆走完所有邊）":"不存在單一歐拉路徑（圖已分叉/碎裂，需以分叉點切分 contig）"}。氣泡 ${result.bubbles.length} 個${result.bubbles.length?"："+result.bubbles.map(b=>esc(b.from)+"⇢"+esc(b.to)+"（"+b.paths.length+" 條路徑）").join("、"):""}。</p>`;
+ drawGraph();
+}
+function loadSample(err){
+ const reads=simulateReads(SAMPLE_GENOME,40,14,err?0.02:0,7);
+ $("reads").value=reads.join("\n");run();
+}
+$("sample").onclick=()=>loadSample(false);
+$("errSample").onclick=()=>loadSample(true);
+$("run").onclick=run;
+for(const id of["k","minCov","minLen"]){$(id).oninput=()=>{$(id+"V").textContent=$(id).value;run();};}
+loadSample(false);
+window.__app={cleanSeq,parseReads,buildGraph,unitigs,findBubbles,n50,assemble,simulateReads,SAMPLE_GENOME,get result(){return result;},run};
+</script></body></html>
